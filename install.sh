@@ -15,7 +15,7 @@ if ((${#miss[@]})); then
 fi
 
 mkdir -p "$HOME/.config/quickshell/quickPaper" "$HOME/.local/bin"
-cp "$here/quickshell/shell.qml" "$HOME/.config/quickshell/quickPaper/shell.qml"
+cp -a "$here/quickshell/." "$HOME/.config/quickshell/quickPaper/"
 install -m 755 "$here/scripts/quickpaper.sh" "$HOME/.local/bin/quickpaper.sh"
 
 echo "Installed:"
