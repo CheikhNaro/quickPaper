@@ -105,7 +105,6 @@ ShellRoot {
 
     Component.onCompleted: {
         try { root.appliquerConfig(configInitial.text()) } catch (e) {}
-        if (!configProc.running) configProc.running = true
         if (!ecranProc.running) ecranProc.running = true
         if (root.ouvert) root.appliquerFond()
     }
@@ -188,7 +187,7 @@ ShellRoot {
         if (applyProc.running) root.enAttente = c
         else root.lancer(c)
     }
-    // Fermeture : on quitte complètement pour libérer la RAM.
+    // Fermeture : on masque simplement le panneau pour garder l'instance chaude (bascule instantanée).
     function cacher() {
         root.ouvert = false
         root.enAttenteEcran = false
@@ -196,7 +195,6 @@ ShellRoot {
         degelHover.stop()
         hoverDebounce.stop()
         root.retirerFond()
-        Qt.quit()
     }
     function montrer() {
         if (root.ecranNom !== "") {
@@ -218,7 +216,6 @@ ShellRoot {
             rechercher.stop()
             root.remplir(root.tous)
         }
-        if (!configProc.running) configProc.running = true
         if (!initProc.running) initProc.running = true
         root.appliquerFond()
     }
@@ -309,7 +306,7 @@ ShellRoot {
         // frappe, donc la surface était recréée et mango rejouait le fade
         // d'ouverture de la layer quickPaper.
         images.clear()
-        for (const e of entrees) images.append(e)
+        if (entrees.length > 0) images.append(entrees)
         root.vue = entrees
         const i = entrees.findIndex(e => e.chemin === (garde || depart))
         liste.currentIndex = i >= 0 ? i : 0
@@ -471,7 +468,7 @@ ShellRoot {
                     spacing: root.espacement
                     clip: false
                     keyNavigationWraps: false
-                    cacheBuffer: 450
+                    cacheBuffer: 150
                     highlightRangeMode: ListView.StrictlyEnforceRange
                     preferredHighlightBegin: width / 2 - root.pas / 2
                     preferredHighlightEnd: width / 2 + root.pas / 2

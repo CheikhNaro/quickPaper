@@ -188,27 +188,24 @@ def scan_wallpapers():
 
 def main():
     env_cur = os.environ.get("QUICKPAPER_CURRENT", "")
-    env_screen = os.environ.get("QUICKPAPER_ECRAN", "")
     env_accent = os.environ.get("QUICKPAPER_ACCENT", "")
 
-    # IPC lancés tout de suite, en parallèle du scan (qui prend ~5 ms).
-    p_cur = None if env_cur else demarrer(["noctalia", "msg", "wallpaper-get"])
-    p_screen = None if env_screen else demarrer(["mmsg", "get", "cursorpos"])
+    # Utilise le cache `depart` immédiatement (0 ms) au lieu d'attendre noctalia IPC (~50 ms).
+    depart = env_cur or lire_depart()
+    p_cur = None if depart else demarrer(["noctalia", "msg", "wallpaper-get"])
 
     entries = scan_wallpapers()
 
-    depart = env_cur or terminer(p_cur)
-    if depart:
-        ecrire_depart(depart)
-    else:
-        depart = lire_depart()
+    if not depart:
+        depart = terminer(p_cur)
+        if depart:
+            ecrire_depart(depart)
 
-    screen = env_screen or ecran_depuis_json(terminer(p_screen))
     accent = env_accent or get_accent()
 
     print(
         json.dumps(
-            {"depart": depart, "screen": screen, "accent": accent, "entries": entries}
+            {"depart": depart, "accent": accent, "entries": entries}
         )
     )
 
