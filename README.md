@@ -3,7 +3,7 @@
 A keyboard-driven wallpaper carousel for Wayland, built on [Quickshell](https://quickshell.out-of-focus.com/).
 One keybind opens a full-screen overlay: a slanted carousel of your wallpaper folder with live fuzzy search (`fzf`), `Enter` applies instantly via Noctalia, the overlay stays open so you can keep browsing, and `Esc` closes.
 
-https://github.com/user-attachments/assets/d6bee3e5-5c60-46df-b0ee-9014dbb881b1
+https://github.com/user-attachments/assets/64fb38bd-edce-492a-b874-7c6a7d92b201
 
 - **720×405 thumbnail cache** — generated in parallel with ImageMagick; only new or modified files are regenerated
 - **Static image formats** (`jpg`, `jpeg`, `png`, `webp`, `avif`) — no video/animated wallpapers
