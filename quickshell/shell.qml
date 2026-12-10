@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Effects
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -197,12 +198,7 @@ ShellRoot {
         root.retirerFond()
     }
     function montrer() {
-        if (root.ecranNom !== "") {
-            root.enAttenteEcran = false
-            root.ouvert = true
-        } else {
-            root.enAttenteEcran = true
-        }
+        root.enAttenteEcran = true
         if (!ecranProc.running) ecranProc.running = true
         root.recentrer = true
         root.aBouge = false
@@ -280,9 +276,17 @@ ShellRoot {
         onTriggered: { if (pendingIndex >= 0 && !root.hoverGele) { liste.currentIndex = pendingIndex; root.aBouge = true } }
     }
 
+    FileView {
+        id: accentWatch
+        path: Quickshell.env("HOME") + "/.cache/matugen/quickpaper-accent.conf"
+        printErrors: false
+        watchChanges: true
+        onFileChanged: { if (!accentProc.running) accentProc.running = true }
+    }
+
     Process {
         id: accentProc
-        command: ["sh", "-c", "awk '/^active_border_color/{print $2; exit}' ~/.config/kitty/themes/noctalia.conf"]
+        command: ["sh", "-c", "awk '/^active_border_color/{print $2; exit}' ~/.cache/matugen/quickpaper-accent.conf"]
         stdout: StdioCollector {
             onStreamFinished: {
                 const c = (this.text || "").trim()
@@ -468,7 +472,7 @@ ShellRoot {
                     spacing: root.espacement
                     clip: false
                     keyNavigationWraps: false
-                    cacheBuffer: 150
+                    cacheBuffer: Math.max(150, root.voisinesVisibles * root.pas)
                     highlightRangeMode: ListView.StrictlyEnforceRange
                     preferredHighlightBegin: width / 2 - root.pas / 2
                     preferredHighlightEnd: width / 2 + root.pas / 2
@@ -512,6 +516,11 @@ ShellRoot {
                             height: root.carteH
                             anchors.verticalCenter: parent.verticalCenter
                             anchors.horizontalCenter: parent.horizontalCenter
+                            readonly property real ox: (imageCarte.width - width) / 2
+                            readonly property real rayonEffectif: Math.min(root.rayonCarte, Math.min(Math.max(0, width - root.cisaille), height) / 2)
+                            readonly property real slantHypot: Math.hypot(root.cisaille, height) || 1
+                            readonly property real sx: rayonEffectif * root.cisaille / slantHypot
+                            readonly property real sy: rayonEffectif * height / slantHypot
                             // L'actif reste centré dans son slot ; les bandes sont
                             // repoussées de `ecart` pour laisser la place à la carte
                             // élargie et garder exactement `espacement` entre elles.
@@ -524,16 +533,61 @@ ShellRoot {
                             opacity: slot.dansLaVue ? (slot.actif ? 1 : root.opaciteVoisine) : 0
                             visible: opacity > 0
                             Behavior on width { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeDefilement; easing.type: Easing.OutCubic } }
-                            Behavior on opacity { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeOpacite } }
+                            Behavior on opacity { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeOpacite; easing.type: Easing.OutCubic } }
 
-                            // Carte : image droite + masque en parallélogramme arrondi.
-                            // Le masque est peint directement : un Rectangle radius+clip
-                            // ne suit pas les coins arrondis, et Matrix4x4 sur le masque
-                            // est ignoré lors de la conversion en texture.
+                            // Géométrie partagée du parallélogramme arrondi (masque + bordure).
+                            component ParallelogramPath: ShapePath {
+                                startX: visuel.ox + root.cisaille - visuel.sx
+                                startY: visuel.sy
+                                PathQuad {
+                                    x: visuel.ox + root.cisaille + visuel.rayonEffectif
+                                    y: 0
+                                    controlX: visuel.ox + root.cisaille
+                                    controlY: 0
+                                }
+                                PathLine {
+                                    x: visuel.ox + visuel.width - visuel.rayonEffectif
+                                    y: 0
+                                }
+                                PathQuad {
+                                    x: visuel.ox + visuel.width - visuel.sx
+                                    y: visuel.sy
+                                    controlX: visuel.ox + visuel.width
+                                    controlY: 0
+                                }
+                                PathLine {
+                                    x: visuel.ox + visuel.width - root.cisaille + visuel.sx
+                                    y: visuel.height - visuel.sy
+                                }
+                                PathQuad {
+                                    x: visuel.ox + visuel.width - root.cisaille - visuel.rayonEffectif
+                                    y: visuel.height
+                                    controlX: visuel.ox + visuel.width - root.cisaille
+                                    controlY: visuel.height
+                                }
+                                PathLine {
+                                    x: visuel.ox + visuel.rayonEffectif
+                                    y: visuel.height
+                                }
+                                PathQuad {
+                                    x: visuel.ox + visuel.sx
+                                    y: visuel.height - visuel.sy
+                                    controlX: visuel.ox
+                                    controlY: visuel.height
+                                }
+                                PathLine {
+                                    x: visuel.ox + root.cisaille - visuel.sx
+                                    y: visuel.sy
+                                }
+                            }
+
+                            // Image de taille fixe : pas de recalcul de crop ni de
+                            // réallocation de texture FBO pendant l'animation de largeur.
                             Image {
                                 id: imageCarte
-                                width: visuel.width
-                                height: visuel.height
+                                width: root.carteL + root.cisaille
+                                height: root.carteH
+                                anchors.centerIn: parent
                                 source: slot.mini ? ("file://" + slot.mini) : ""
                                 sourceSize: Qt.size(720, 405)
                                 fillMode: Image.PreserveAspectCrop
@@ -543,47 +597,20 @@ ShellRoot {
                                 visible: false
                             }
 
-                            Canvas {
+                            Item {
                                 id: masqueCarte
-                                x: imageCarte.x; y: imageCarte.y
-                                width: imageCarte.width; height: imageCarte.height
+                                anchors.fill: imageCarte
                                 layer.enabled: true
                                 visible: false
-                                onWidthChanged: requestPaint()
-                                onHeightChanged: requestPaint()
-                                onPaint: {
-                                    const ctx = getContext("2d")
-                                    ctx.reset()
-                                    ctx.fillStyle = "white"
-                                    const H = height, I = root.cisaille
-                                    const L = width - I
-                                    const bx = I
-                                    const r = Math.min(root.rayonCarte, Math.min(L, H) / 2)
-                                    const C = [[bx, 0], [bx + L, 0], [bx + L - I, H], [bx - I, H]]
-                                    function dir(A, B) {
-                                        const dx = B[0] - A[0], dy = B[1] - A[1]
-                                        const n = Math.sqrt(dx * dx + dy * dy) || 1
-                                        return [dx / n, dy / n]
+
+                                Shape {
+                                    anchors.fill: parent
+                                    preferredRendererType: Shape.CurveRenderer
+                                    ParallelogramPath {
+                                        fillColor: "white"
+                                        strokeColor: "transparent"
+                                        strokeWidth: -1
                                     }
-                                    ctx.beginPath()
-                                    for (let i = 0; i < 4; ++i) {
-                                        const X = C[i], P = C[(i + 3) % 4], N = C[(i + 1) % 4]
-                                        const u = dir(X, P), v = dir(X, N)
-                                        const p1 = [X[0] + u[0] * r, X[1] + u[1] * r]
-                                        const p2 = [X[0] + v[0] * r, X[1] + v[1] * r]
-                                        if (i === 0) ctx.moveTo(p1[0], p1[1])
-                                        else ctx.lineTo(p1[0], p1[1])
-                                        ctx.quadraticCurveTo(X[0], X[1], p2[0], p2[1])
-                                    }
-                                    ctx.closePath()
-                                    ctx.fill()
-                                }
-                                Connections {
-                                    target: root
-                                    function onRayonCarteChanged() { masqueCarte.requestPaint() }
-                                    function onSlantChanged() { masqueCarte.requestPaint() }
-                                    function onCarteLChanged() { masqueCarte.requestPaint() }
-                                    function onCarteHChanged() { masqueCarte.requestPaint() }
                                 }
                             }
 
@@ -594,48 +621,18 @@ ShellRoot {
                                 maskSource: masqueCarte
                             }
 
-                            // Bordure de 2 px sur la carte centrée.
-                            Canvas {
+                            // Bordure de 3 px sur la carte centrée (fondu doux).
+                            Shape {
                                 id: bordureCarte
-                                x: imageCarte.x; y: imageCarte.y
-                                width: imageCarte.width; height: imageCarte.height
-                                visible: slot.actif
-                                onWidthChanged: requestPaint()
-                                onHeightChanged: requestPaint()
-                                onPaint: {
-                                    const ctx = getContext("2d")
-                                    ctx.reset()
-                                    const H = height, I = root.cisaille
-                                    const L = width - I
-                                    const bx = I
-                                    const r = Math.min(root.rayonCarte, Math.min(L, H) / 2)
-                                    const C = [[bx, 0], [bx + L, 0], [bx + L - I, H], [bx - I, H]]
-                                    function dir(A, B) {
-                                        const dx = B[0] - A[0], dy = B[1] - A[1]
-                                        const n = Math.sqrt(dx * dx + dy * dy) || 1
-                                        return [dx / n, dy / n]
-                                    }
-                                    ctx.beginPath()
-                                    for (let i = 0; i < 4; ++i) {
-                                        const X = C[i], P = C[(i + 3) % 4], N = C[(i + 1) % 4]
-                                        const u = dir(X, P), v = dir(X, N)
-                                        const p1 = [X[0] + u[0] * r, X[1] + u[1] * r]
-                                        const p2 = [X[0] + v[0] * r, X[1] + v[1] * r]
-                                        if (i === 0) ctx.moveTo(p1[0], p1[1])
-                                        else ctx.lineTo(p1[0], p1[1])
-                                        ctx.quadraticCurveTo(X[0], X[1], p2[0], p2[1])
-                                    }
-                                    ctx.closePath()
-                                    ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.99)
-                                    ctx.lineWidth = 3
-                                    ctx.stroke()
-                                }
-                                Connections {
-                                    target: root
-                                    function onRayonCarteChanged() { bordureCarte.requestPaint() }
-                                    function onSlantChanged() { bordureCarte.requestPaint() }
-                                    function onCarteLChanged() { bordureCarte.requestPaint() }
-                                    function onCarteHChanged() { bordureCarte.requestPaint() }
+                                anchors.fill: imageCarte
+                                preferredRendererType: Shape.CurveRenderer
+                                opacity: slot.actif ? 1 : 0
+                                visible: opacity > 0
+                                Behavior on opacity { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeDefilement; easing.type: Easing.OutCubic } }
+                                ParallelogramPath {
+                                    fillColor: "transparent"
+                                    strokeColor: Qt.rgba(1, 1, 1, 0.99)
+                                    strokeWidth: 3
                                 }
                             }
 
@@ -679,7 +676,7 @@ ShellRoot {
                     Text {
                         width: scene.width
                         horizontalAlignment: Text.AlignHCenter
-                        text: root.applique ? "recoloring your shell ..."
+                        text: root.applique ? "Applying ..."
                             : root.echec ? "failed"
                             : root.vidage ? "Done 󰄬"
                             : ""

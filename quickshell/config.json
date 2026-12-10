@@ -16,10 +16,10 @@
     "overlay_opacity": 0.7,
     "fast_jump": 7,
     "fill_duration": 2000,
-    "unfill_duration": 1500,
+    "unfill_duration": 350,
     "pulse_duration": 2000,
     "loading_width": 300,
     "loading_height": 5,
     "scroll_duration": 200,
-    "opacity_duration": 200
+    "opacity_duration": 500
 }
