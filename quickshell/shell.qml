@@ -59,6 +59,8 @@ ShellRoot {
     property real opaciteVoisine: 0.7
     // Opacité du voile sombre plein écran (config.json : overlay_opacity).
     property real overlayOpacite: 0.9
+    // Activation du voile sombre (config.json : overlay_enabled).
+    property bool overlayActif: true
     // Hauteur de la rangée : la carte, sa marge, plus la place du nom sous la carte.
     readonly property int hauteurRangee: carteH + margeCarte + 16
     readonly property real cisaille: slant * carteH
@@ -68,6 +70,29 @@ ShellRoot {
     // Décalage qui repousse la bande voisine pour laisser la place à la carte
     // active et conserver exactement `espacement` entre les deux.
     readonly property real ecart: (carteL - largeurTranche) / 2
+
+    // ── second mode : colonne verticale collée à un bord ────────────
+    // view_mode = "carousel" (défaut) ou "vertical" (config.json).
+    // En mode vertical : barre de recherche en haut, miniatures empilées
+    // verticalement sur le bord gauche ou droit, sans pente. La carte du
+    // milieu peut être agrandie en hauteur (vertical_active_height).
+    property string modeAffichage: "carousel"
+    readonly property bool modeVertical: modeAffichage === "vertical"
+    property string coteVertical: "left"
+    property int largeurVerticale: 440
+    property int hauteurActiveVerticale: 248
+    property int largeurVoisineVerticale: 300
+    property int hauteurVoisineVerticale: 90
+    property int espacementV: 8
+    property int voisinesVerticales: 8
+    property int margeVerticale: 48
+    property int hautVerticale: 140
+    property int basVerticale: 70
+    property int hautRechercheVerticale: 40
+    // Hauteur d'un slot voisin : les slots ne bougent pas, la carte active
+    // déborde et repousse ses voisines (même principe que le carrousel).
+    readonly property real pasVertical: hauteurVoisineVerticale
+    readonly property real ecartVertical: Math.max(0, (hauteurActiveVerticale - hauteurVoisineVerticale) / 2)
 
     property int sautRapide: 3
     readonly property string mono: "JetBrainsMono Nerd Font"
@@ -118,6 +143,9 @@ ShellRoot {
         if (texte === root.derniereConfig) return
         root.derniereConfig = texte
         const n = (v, def) => typeof v === "number" && isFinite(v) ? v : def
+        const ancienMode = root.modeVertical
+        const ancienIndex = root.pret ? root.indexListe() : -1
+        const ancienTexte = root.pret ? root.texteActif() : ""
         carteL = Math.max(1, n(d.card_width, carteL))
         carteH = Math.max(1, n(d.card_height, carteH))
         slant = n(d.slant, slant)
@@ -127,8 +155,31 @@ ShellRoot {
         espacement = Math.max(0, n(d.spacing, espacement))
         opaciteVoisine = Math.max(0, Math.min(1, n(d.neighbor_opacity, opaciteVoisine)))
         overlayOpacite = Math.max(0, Math.min(1, n(d.overlay_opacity, overlayOpacite)))
+        overlayActif = typeof d.overlay_enabled === "boolean" ? d.overlay_enabled : overlayActif
         voisinesVisibles = Math.max(0, n(d.visible_neighbors, voisinesVisibles))
         sautRapide = Math.max(1, Math.round(n(d.fast_jump, sautRapide)))
+
+        // Second mode d'affichage (accepte aussi "sidebar"/"verticale").
+        const modeBrut = String(d.view_mode || d.mode || modeAffichage).toLowerCase()
+        modeAffichage = (modeBrut === "vertical" || modeBrut === "verticale" || modeBrut === "sidebar") ? "vertical" : "carousel"
+        coteVertical = String(d.vertical_side || d.side || coteVertical).toLowerCase() === "right" ? "right" : "left"
+        largeurVerticale = Math.max(80, n(d.vertical_width, largeurVerticale))
+        hauteurActiveVerticale = Math.max(20, n(d.vertical_active_height, hauteurActiveVerticale))
+        largeurVoisineVerticale = Math.max(20, n(d.vertical_neighbor_width, largeurVoisineVerticale))
+        hauteurVoisineVerticale = Math.max(10, n(d.vertical_neighbor_height, hauteurVoisineVerticale))
+        espacementV = Math.max(0, n(d.vertical_spacing, n(d.spacing, espacementV)))
+        voisinesVerticales = Math.max(0, n(d.vertical_visible_neighbors, voisinesVerticales))
+        margeVerticale = Math.max(0, n(d.vertical_margin, margeVerticale))
+        hautVerticale = Math.max(0, n(d.vertical_top, hautVerticale))
+        basVerticale = Math.max(0, n(d.vertical_bottom, basVerticale))
+        hautRechercheVerticale = Math.max(0, n(d.vertical_search_top, hautRechercheVerticale))
+        if (largeurVoisineVerticale > largeurVerticale)
+            largeurVoisineVerticale = largeurVerticale
+        if (hauteurActiveVerticale < hauteurVoisineVerticale)
+            hauteurActiveVerticale = hauteurVoisineVerticale
+
+        if (ancienMode !== root.modeVertical && root.pret)
+            root.changerMode(ancienIndex, ancienTexte)
         dureeRemplissage = Math.max(1, n(d.fill_duration, dureeRemplissage))
         dureeVidage = Math.max(1, n(d.unfill_duration, dureeVidage))
         dureePulsation = Math.max(100, n(d.pulse_duration, dureePulsation))
@@ -161,8 +212,68 @@ ShellRoot {
         if (!fondOff.running) fondOff.running = true
     }
 
+    // ── vue active : carrousel ou colonne verticale ─────────────────
+    function listeActive() {
+        return root.modeVertical ? listeV : listeC
+    }
+    function barreActive() {
+        return root.modeVertical ? rechercheV : rechercheC
+    }
+    function texteActif() {
+        return root.modeVertical ? rechercheV.texte : rechercheC.texte
+    }
+    function indexListe() {
+        if (!root.pret) return -1
+        return root.listeActive().currentIndex
+    }
+    // Bascule de mode sans perdre la sélection ni la recherche en cours.
+    function changerMode(idx, texte) {
+        const l = root.listeActive()
+        const barre = root.barreActive()
+        if (texte) barre.definirTexte(texte)
+        if (idx >= 0 && idx < images.count) l.currentIndex = idx
+        Qt.callLater(() => {
+            if (l.currentIndex >= 0) l.positionViewAtIndex(l.currentIndex, ListView.Center)
+            if (root.ouvert) root.barreActive().focuser()
+        })
+    }
+    function texteModifie() {
+        root.animListe = false
+        finAnim.restart()
+        rechercher.restart()
+    }
+    function traiterTouche(e) {
+        const k = e.key
+        const l = root.listeActive()
+        const last = images.count - 1
+        const saut = root.sautRapide
+        if (k === Qt.Key_Escape) root.annuler()
+        else if (k === Qt.Key_Return || k === Qt.Key_Enter) root.valider()
+        else {
+            if (root.modeVertical) {
+                if (k === Qt.Key_Down || k === Qt.Key_Tab) l.incrementCurrentIndex()
+                else if (k === Qt.Key_Up || k === Qt.Key_Backtab) l.decrementCurrentIndex()
+                else if (k === Qt.Key_PageDown) { if (images.count) l.currentIndex = Math.min(last, l.currentIndex + saut) }
+                else if (k === Qt.Key_PageUp) { if (images.count) l.currentIndex = Math.max(0, l.currentIndex - saut) }
+                else if (k === Qt.Key_Home) l.currentIndex = 0
+                else if (k === Qt.Key_End) l.currentIndex = last
+                else return
+            } else {
+                if (k === Qt.Key_Right || k === Qt.Key_Tab) l.incrementCurrentIndex()
+                else if (k === Qt.Key_Left || k === Qt.Key_Backtab) l.decrementCurrentIndex()
+                else if (k === Qt.Key_PageDown) { if (images.count) l.currentIndex = Math.min(last, l.currentIndex + saut) }
+                else if (k === Qt.Key_PageUp) { if (images.count) l.currentIndex = Math.max(0, l.currentIndex - saut) }
+                else if (k === Qt.Key_Home) l.currentIndex = 0
+                else if (k === Qt.Key_End) l.currentIndex = last
+                else return
+            }
+            root.aBouge = true
+        }
+        e.accepted = true
+    }
     function cheminCourant() {
-        return liste.currentIndex >= 0 && liste.currentIndex < images.count ? images.get(liste.currentIndex).chemin : ""
+        const l = root.listeActive()
+        return l.currentIndex >= 0 && l.currentIndex < images.count ? images.get(l.currentIndex).chemin : ""
     }
     function lancer(c) {
         root.applique = true
@@ -207,8 +318,8 @@ ShellRoot {
         root.hoverGele = false
         degelHover.stop()
         hoverDebounce.stop()
-        if (recherche.text) {
-            recherche.text = ""
+        if (root.texteActif()) {
+            root.barreActive().vider()
             rechercher.stop()
             root.remplir(root.tous)
         }
@@ -273,7 +384,7 @@ ShellRoot {
         interval: 15
         property int pendingIndex: -1
         onPendingIndexChanged: { if (!root.hoverGele) restart() }
-        onTriggered: { if (pendingIndex >= 0 && !root.hoverGele) { liste.currentIndex = pendingIndex; root.aBouge = true } }
+        onTriggered: { if (pendingIndex >= 0 && !root.hoverGele) { root.listeActive().currentIndex = pendingIndex; root.aBouge = true } }
     }
 
     FileView {
@@ -313,10 +424,12 @@ ShellRoot {
         if (entrees.length > 0) images.append(entrees)
         root.vue = entrees
         const i = entrees.findIndex(e => e.chemin === (garde || depart))
-        liste.currentIndex = i >= 0 ? i : 0
+        const l = root.listeActive()
+        l.currentIndex = i >= 0 ? i : 0
         if (!pret) pret = true
         Qt.callLater(() => {
-            if (liste.currentIndex >= 0) liste.positionViewAtIndex(liste.currentIndex, ListView.Center)
+            const active = root.listeActive()
+            if (active.currentIndex >= 0) active.positionViewAtIndex(active.currentIndex, ListView.Center)
         })
     }
     function normaliser(s) {
@@ -414,11 +527,12 @@ ShellRoot {
                         const change = !root.pret || !root.memeListe(root.tous, data.entries);
                         root.tous = data.entries;
                         if (change) {
-                            if (recherche.text.trim()) root.filtrer(recherche.text);
+                            const q = root.texteActif();
+                            if (q.trim()) root.filtrer(q);
                             else root.remplir(root.tous);
                         } else if (root.recentrer && !root.aBouge) {
                             const i = root.tous.findIndex(e => e.chemin === root.depart);
-                            if (i >= 0) liste.currentIndex = i;
+                            if (i >= 0) root.listeActive().currentIndex = i;
                         }
                         root.recentrer = false;
                     }
@@ -430,8 +544,49 @@ ShellRoot {
     }
     // 120 ms : laisse le temps à une frappe rapide de se terminer avant de
     // filtrer (25 ms relançait le filtre à chaque caractère).
-    Timer { id: rechercher; interval: 120; onTriggered: root.filtrer(recherche.text) }
+    Timer { id: rechercher; interval: 120; onTriggered: root.filtrer(root.texteActif()) }
     Timer { id: finAnim; interval: 200; onTriggered: root.animListe = true }
+
+    // Barre de recherche commune aux deux modes. `texte` suit la saisie,
+    // `modifie`/`touche` sont relayés au ShellRoot (filtre et clavier).
+    component BarreRecherche: Rectangle {
+        id: barre
+        property string texte: champ.text
+        property string compte: ""
+        signal modifie(string value)
+        signal touche(var evenement)
+        function focuser() { champ.forceActiveFocus() }
+        function vider() { champ.text = "" }
+        function definirTexte(t) { if (champ.text !== t) champ.text = t }
+        height: 40
+        radius: 12
+        color: "#e6000000"
+        border.color: champ.text ? root.accent : "#40ffffff"
+        border.width: 1.5
+
+        Text {
+            id: loupe
+            anchors.verticalCenter: parent.verticalCenter
+            x: 14; text: "󰍉"; color: root.accent
+            font.family: root.mono; font.pixelSize: 18
+        }
+        TextInput {
+            id: champ
+            anchors { left: loupe.right; leftMargin: 10; right: compteAff.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+            color: "white"; font.family: root.sans; font.pixelSize: 15
+            selectionColor: root.accent
+            clip: true
+            onTextChanged: barre.modifie(text)
+            Text { visible: !champ.text; text: "Rechercher …"; color: "#80ffffff"; font: champ.font }
+            Keys.onPressed: e => barre.touche(e)
+        }
+        Text {
+            id: compteAff
+            anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            text: barre.compte
+            color: "#99ffffff"; font.family: root.mono; font.pixelSize: 12
+        }
+    }
 
     PanelWindow {
         id: panneau
@@ -444,18 +599,20 @@ ShellRoot {
         WlrLayershell.namespace: root.blurActif ? "quickPaper" : "quickPaper-noblur"
         WlrLayershell.keyboardFocus: root.ouvert ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
         onVisibleChanged: if (visible) {
-            recherche.forceActiveFocus()
-            if (liste.currentIndex >= 0) Qt.callLater(() => liste.positionViewAtIndex(liste.currentIndex, ListView.Center))
+            root.barreActive().focuser()
+            const l = root.listeActive()
+            if (l.currentIndex >= 0) Qt.callLater(() => l.positionViewAtIndex(l.currentIndex, ListView.Center))
         }
 
         Rectangle {
             anchors.fill: parent
-            color: Qt.rgba(0, 0, 0, root.overlayOpacite)
+            color: root.overlayActif ? Qt.rgba(0, 0, 0, root.overlayOpacite) : "transparent"
             MouseArea { anchors.fill: parent; onClicked: root.cacher() }
         }
 
         Column {
             id: scene
+            visible: !root.modeVertical
             anchors.centerIn: parent
             width: parent.width
             spacing: 0
@@ -465,7 +622,7 @@ ShellRoot {
                 height: root.hauteurRangee
 
                 ListView {
-                    id: liste
+                    id: listeC
                     anchors.fill: parent
                     orientation: ListView.Horizontal
                     model: images
@@ -488,7 +645,7 @@ ShellRoot {
                         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                         onWheel: e => {
                             const d = e.angleDelta.y !== 0 ? e.angleDelta.y : e.angleDelta.x
-                            if (d < 0) liste.incrementCurrentIndex(); else if (d > 0) liste.decrementCurrentIndex()
+                            if (d < 0) listeC.incrementCurrentIndex(); else if (d > 0) listeC.decrementCurrentIndex()
                             if (d !== 0) root.aBouge = true
                         }
                     }
@@ -500,14 +657,14 @@ ShellRoot {
                         required property string mini
                         required property string nom
                         readonly property bool actif: ListView.isCurrentItem
-                        readonly property int rang: index - liste.currentIndex
+                        readonly property int rang: index - listeC.currentIndex
                         // Contenu : carte pleine pour l'actif, bande étroite sinon.
                         readonly property real largeur: slot.actif ? root.carteL : root.largeurTranche
                         // Boîte du parallélogramme : largeur + cisaillement.
                         readonly property real boite: slot.largeur + root.cisaille
                         readonly property bool dansLaVue: Math.abs(slot.rang) <= root.voisinesVisibles
                         width: root.pas
-                        height: liste.height
+                        height: listeC.height
                         z: slot.actif ? 100 : 50
 
                         Item {
@@ -641,7 +798,7 @@ ShellRoot {
                                 hoverEnabled: !root.hoverGele
                                 cursorShape: Qt.PointingHandCursor
                                 onEntered: if (!root.hoverGele) hoverDebounce.pendingIndex = slot.index
-                                onClicked: { root.aBouge = true; liste.currentIndex = slot.index; root.valider() }
+                                onClicked: { root.aBouge = true; listeC.currentIndex = slot.index; root.valider() }
                             }
                         }
                     }
@@ -652,7 +809,7 @@ ShellRoot {
                     // Le nom passe SOUS la carte (avant, ancré en bas de la rangée,
                     // il débordait sur le bas de la carte).
                     y: (parent.height + root.carteH) / 2 + 10
-                    text: liste.currentIndex >= 0 && liste.currentIndex < images.count ? images.get(liste.currentIndex).nom : ""
+                    text: listeC.currentIndex >= 0 && listeC.currentIndex < images.count ? images.get(listeC.currentIndex).nom : ""
                     color: "white"
                     opacity: 0.88
                     font.family: root.sans
@@ -741,54 +898,13 @@ ShellRoot {
             Item {
                 width: scene.width
                 height: 40
-                Rectangle {
-                    id: barre
-                    width: 360; height: 40; radius: 12
+                BarreRecherche {
+                    id: rechercheC
+                    width: 360
                     anchors.centerIn: parent
-                    color: "#e6000000"
-                    border.color: recherche.text ? root.accent : "#40ffffff"
-                    border.width: 1.5
-                    Text {
-                        id: loupe
-                        anchors.verticalCenter: parent.verticalCenter
-                        x: 14; text: "󰍉"; color: root.accent
-                        font.family: root.mono; font.pixelSize: 18
-                    }
-                    TextInput {
-                        id: recherche
-                        anchors { left: loupe.right; leftMargin: 10; right: compte.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                        color: "white"; font.family: root.sans; font.pixelSize: 15
-                        selectionColor: root.accent
-                        focus: true; clip: true
-                        onTextChanged: {
-                            root.animListe = false
-                            finAnim.restart()
-                            rechercher.restart()
-                        }
-                        Text { visible: !recherche.text; text: "Rechercher …"; color: "#80ffffff"; font: recherche.font }
-                        Keys.onPressed: e => {
-                            const k = e.key, last = images.count - 1, saut = root.sautRapide
-                            if (k === Qt.Key_Escape) root.annuler()
-                            else if (k === Qt.Key_Return || k === Qt.Key_Enter) root.valider()
-                            else {
-                                if (k === Qt.Key_Right || k === Qt.Key_Tab) liste.incrementCurrentIndex()
-                                else if (k === Qt.Key_Left || k === Qt.Key_Backtab) liste.decrementCurrentIndex()
-                                else if (k === Qt.Key_PageDown) { if (images.count) liste.currentIndex = Math.min(last, liste.currentIndex + saut) }
-                                else if (k === Qt.Key_PageUp) { if (images.count) liste.currentIndex = Math.max(0, liste.currentIndex - saut) }
-                                else if (k === Qt.Key_Home) liste.currentIndex = 0
-                                else if (k === Qt.Key_End) liste.currentIndex = last
-                                else return
-                                root.aBouge = true
-                            }
-                            e.accepted = true
-                        }
-                    }
-                    Text {
-                        id: compte
-                        anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
-                        text: images.count ? (liste.currentIndex + 1) + " / " + images.count : "aucun"
-                        color: "#99ffffff"; font.family: root.mono; font.pixelSize: 12
-                    }
+                    compte: images.count ? (listeC.currentIndex + 1) + " / " + images.count : "aucun"
+                    onModifie: root.texteModifie()
+                    onTouche: e => root.traiterTouche(e)
                 }
             }
 
@@ -803,6 +919,257 @@ ShellRoot {
                     text: root.echec ? "échec — Échap pour masquer"
                         : root.confirme ? "✓  appliqué  —  Échap pour masquer"
                         : "← →   parcourir      ⇞ ⇟  lots      ⏎  appliquer      Échap  Masquer"
+                    color: root.echec ? "#ff6b6b" : root.confirme ? root.accent : "#88ffffff"
+                    font.family: root.mono; font.pixelSize: 12
+                    Behavior on color { ColorAnimation { duration: 200 } }
+                }
+            }
+        }
+
+        // ── mode vertical : colonne collée à gauche ou à droite ─────
+        // Recherche en haut, miniatures empilées sans pente. La carte du
+        // milieu est agrandie (hauteur configurable) et repousse ses voisines.
+        Item {
+            id: sceneVerticale
+            anchors.fill: parent
+            visible: root.modeVertical
+
+            BarreRecherche {
+                id: rechercheV
+                width: Math.min(360, listeV.width)
+                anchors.horizontalCenter: listeV.horizontalCenter
+                y: root.hautRechercheVerticale
+                compte: images.count ? (listeV.currentIndex + 1) + " / " + images.count : "aucun"
+                onModifie: root.texteModifie()
+                onTouche: e => root.traiterTouche(e)
+            }
+
+            ListView {
+                id: listeV
+                x: root.coteVertical === "right" ? parent.width - width - root.margeVerticale : root.margeVerticale
+                y: root.hautVerticale
+                width: root.largeurVerticale
+                height: Math.max(1, parent.height - root.hautVerticale - root.basVerticale)
+                orientation: ListView.Vertical
+                model: images
+                spacing: root.espacementV
+                // Contrairement au carrousel, la colonne ne doit pas déborder
+                // sur la barre de recherche ni sur l'aide en bas.
+                clip: true
+                keyNavigationWraps: false
+                cacheBuffer: Math.max(150, root.voisinesVerticales * (root.pasVertical + root.espacementV))
+                highlightRangeMode: ListView.StrictlyEnforceRange
+                preferredHighlightBegin: height / 2 - root.pasVertical / 2
+                preferredHighlightEnd: height / 2 + root.pasVertical / 2
+                highlightMoveDuration: root.animListe ? root.dureeDefilement : 0
+                reuseItems: true
+                displaced: Transition { NumberAnimation { properties: "y"; duration: root.animListe ? root.dureeDefilement : 0; easing.type: Easing.OutCubic } }
+                moveDisplaced: Transition { NumberAnimation { properties: "y"; duration: root.animListe ? root.dureeDefilement : 0; easing.type: Easing.OutCubic } }
+
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: e => {
+                        const d = e.angleDelta.y !== 0 ? e.angleDelta.y : e.angleDelta.x
+                        if (d < 0) listeV.incrementCurrentIndex(); else if (d > 0) listeV.decrementCurrentIndex()
+                        if (d !== 0) root.aBouge = true
+                    }
+                }
+
+                delegate: Item {
+                    id: slotV
+                    required property int index
+                    required property string chemin
+                    required property string mini
+                    required property string nom
+                    readonly property bool actif: ListView.isCurrentItem
+                    readonly property int rang: index - listeV.currentIndex
+                    readonly property bool dansLaVue: Math.abs(slotV.rang) <= root.voisinesVerticales
+                    width: listeV.width
+                    height: root.pasVertical
+                    z: slotV.actif ? 100 : 50
+
+                    Item {
+                        id: visuelV
+                        readonly property real largeur: slotV.actif ? root.largeurVerticale : root.largeurVoisineVerticale
+                        readonly property real hauteur: slotV.actif ? root.hauteurActiveVerticale : root.hauteurVoisineVerticale
+                        readonly property real rayonEffectif: Math.min(root.rayonCarte, Math.min(width, height) / 2)
+                        width: largeur
+                        height: hauteur
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.verticalCenter: parent.verticalCenter
+                        opacity: slotV.dansLaVue ? (slotV.actif ? 1 : root.opaciteVoisine) : 0
+                        visible: opacity > 0
+                        // Même principe que le carrousel : les voisines sont
+                        // repoussées de la moitié de la différence de hauteur.
+                        transform: Translate {
+                            y: slotV.actif ? 0 : (slotV.rang > 0 ? root.ecartVertical : -root.ecartVertical)
+                            Behavior on y { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeDefilement; easing.type: Easing.OutCubic } }
+                        }
+                        Behavior on width { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeDefilement; easing.type: Easing.OutCubic } }
+                        Behavior on height { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeDefilement; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeOpacite; easing.type: Easing.OutCubic } }
+
+                        // Image fixe (taille max) : le masque s'anime, pas la texture.
+                        Image {
+                            id: imageCarteV
+                            width: root.largeurVerticale
+                            height: root.hauteurActiveVerticale
+                            anchors.centerIn: parent
+                            source: slotV.mini ? ("file://" + slotV.mini) : ""
+                            sourceSize: Qt.size(720, 405)
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            cache: true
+                            smooth: true
+                            visible: false
+                        }
+
+                        Item {
+                            id: masqueCarteV
+                            anchors.fill: imageCarteV
+                            layer.enabled: true
+                            visible: false
+
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: visuelV.width
+                                height: visuelV.height
+                                radius: visuelV.rayonEffectif
+                                color: "white"
+                            }
+                        }
+
+                        MultiEffect {
+                            source: imageCarteV
+                            anchors.fill: imageCarteV
+                            maskEnabled: true
+                            maskSource: masqueCarteV
+                        }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: visuelV.rayonEffectif
+                            color: "transparent"
+                            border.color: Qt.rgba(1, 1, 1, 0.99)
+                            border.width: 3
+                            opacity: slotV.actif ? 1 : 0
+                            visible: opacity > 0
+                            Behavior on opacity { enabled: root.pret && root.animListe; NumberAnimation { duration: root.dureeDefilement; easing.type: Easing.OutCubic } }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            hoverEnabled: !root.hoverGele
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: if (!root.hoverGele) hoverDebounce.pendingIndex = slotV.index
+                            onClicked: { root.aBouge = true; listeV.currentIndex = slotV.index; root.valider() }
+                        }
+                    }
+                }
+            }
+
+            // Nom du fond actif, affiché à l'intérieur de l'écran (à droite
+            // de la colonne si elle est à gauche, à gauche sinon).
+            Text {
+                id: titreV
+                readonly property int idx: listeV.currentIndex
+                readonly property bool aDroite: root.coteVertical === "right"
+                text: idx >= 0 && idx < images.count ? images.get(idx).nom : ""
+                color: "white"
+                opacity: 0.9
+                font.family: root.sans
+                font.pixelSize: 30
+                font.weight: Font.Medium
+                style: Text.Raised
+                styleColor: "#99000000"
+                wrapMode: Text.Wrap
+                horizontalAlignment: aDroite ? Text.AlignRight : Text.AlignLeft
+                x: aDroite ? root.margeVerticale : listeV.x + listeV.width + 32
+                width: Math.max(0, aDroite ? listeV.x - root.margeVerticale - 32 : parent.width - x - root.margeVerticale)
+                y: listeV.y + listeV.height / 2 - height / 2
+            }
+
+            // État de l'application (même rendu que le carrousel).
+            Column {
+                id: legendeV
+                anchors.horizontalCenter: listeV.horizontalCenter
+                y: root.hautRechercheVerticale + 52
+                spacing: 10
+
+                Text {
+                    width: Math.min(360, listeV.width)
+                    horizontalAlignment: Text.AlignHCenter
+                    text: root.applique ? "Applying ..."
+                        : root.echec ? "failed"
+                        : root.vidage ? "Done 󰄬"
+                        : ""
+                    opacity: text ? 0.85 : 0
+                    color: root.echec ? "#ff6b6b" : root.accent
+                    font.family: root.mono
+                    font.pixelSize: 12
+                    Behavior on opacity { NumberAnimation { duration: 150 } }
+                    Behavior on color { ColorAnimation { duration: 250 } }
+                }
+
+                Rectangle {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    opacity: (root.applique || root.vidage) ? 1 : 0
+                    width: root.largeurChargement; height: root.hauteurChargement; radius: height / 2
+                    color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.25)
+                    Rectangle {
+                        id: ongletRempliV
+                        readonly property bool chargementActif: root.applique
+                        width: 0
+                        height: parent.height; radius: parent.radius
+                        color: root.echec ? "#ff6b6b" : root.accent
+                        Behavior on color { ColorAnimation { duration: 250 } }
+                        states: [
+                            State {
+                                name: "rempli"
+                                when: ongletRempliV.chargementActif
+                                PropertyChanges { target: ongletRempliV; width: parent.width }
+                            },
+                            State {
+                                name: "vide"
+                                when: !ongletRempliV.chargementActif
+                                PropertyChanges { target: ongletRempliV; width: 0 }
+                            }
+                        ]
+                        transitions: [
+                            Transition {
+                                to: "rempli"
+                                NumberAnimation { properties: "width"; duration: root.dureeRemplissage; easing.type: Easing.OutCubic }
+                            },
+                            Transition {
+                                to: "vide"
+                                NumberAnimation { properties: "width"; duration: root.dureeVidage; easing.type: Easing.OutCubic }
+                            }
+                        ]
+                        SequentialAnimation on opacity {
+                            running: ongletRempliV.chargementActif || root.vidage
+                            loops: Animation.Infinite
+                            NumberAnimation { from: 1; to: 0.15; duration: root.dureePulsation / 2; easing.type: Easing.InOutSine }
+                            NumberAnimation { from: 0.15; to: 1; duration: root.dureePulsation / 2; easing.type: Easing.InOutSine }
+                            onStopped: ongletRempliV.opacity = 1
+                        }
+                    }
+                }
+            }
+
+            Item {
+                x: listeV.x
+                width: listeV.width
+                height: aideV.implicitHeight
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 24
+                Text {
+                    id: aideV
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    text: root.echec ? "échec — Échap pour masquer"
+                        : root.confirme ? "✓  appliqué  —  Échap pour masquer"
+                        : "↑ ↓ parcourir   ⇞ ⇟ lots   ⏎ appliquer   Échap masquer"
                     color: root.echec ? "#ff6b6b" : root.confirme ? root.accent : "#88ffffff"
                     font.family: root.mono; font.pixelSize: 12
                     Behavior on color { ColorAnimation { duration: 200 } }
