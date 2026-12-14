@@ -135,3 +135,8 @@ Thumbnails (`720x405` JPEGs) are stored in `$HOME/.cache/quickpaper/thumbs/` (or
 | Hover / click | Select / apply a card |
 | `Enter` | Apply selected wallpaper (overlay stays open) |
 | `Esc` | Close overlay |
+
+## License
+
+Released under the [MIT License](LICENSE).
+
