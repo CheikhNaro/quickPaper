@@ -15,7 +15,7 @@ cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/quickpaper"
 mkdir -p "$cache_dir" 2>/dev/null || exit 1
 printf '%s' "$orig" > "$cache_dir/depart"
 
-transition=3
+transition=2
 
 req="$cache_dir/matugen.request"
 lock="$cache_dir/matugen.lock"
@@ -34,7 +34,7 @@ fi
 [ -s "$matugen_cfg" ] || matugen_cfg="$cfg"
 
 # ── 1. Animation du fond via awww (démarrage immédiat à 60 fps) ─────────
-awww img --transition-fps 60 --transition-step 90 --transition-duration "$transition" --transition-type any "$orig"
+awww img --transition-fps 60 --transition-step 90 --transition-duration "$transition" --transition-type random "$orig"
 
 # ── 2. Fond de verrouillage prism-lock (écriture atomique) ──────────────
 prism_cfg="$HOME/.config/prism-lock/config.toml"
@@ -105,7 +105,7 @@ setsid -f bash -c '
         # Independent outputs: launch everything at once.
         # 9>&- : aucun enfant ne doit hériter du verrou (sinon un daemon comme
         # swayosd-server le garde ouvert et bloque tous les workers suivants).
-        nice -n 10 bash "$HOME/.config/rofi/scripts/side-image.sh" "$orig" >/dev/null 2>&1 9>&- &
+        nice -n 19 ionice -c3 bash "$HOME/.config/rofi/scripts/side-image.sh" "$orig" >/dev/null 2>&1 9>&- &
         nice -n 19 ionice -c3 /usr/bin/matugen image "$src" -c "$matugen_cfg" \
             -t scheme-smart -m "$mode" --source-color-index 0 -q >/dev/null 2>&1 9>&- &
         nice -n 19 ionice -c3 sh "$HOME/.config/matugen/scripts/sddm-pixie-sync.sh" "$orig" >/dev/null 2>&1 9>&- &

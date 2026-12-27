@@ -3,6 +3,7 @@
 #include <math.h>
 #include <setjmp.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <jpeglib.h>
 #include <pango/pangocairo.h>
@@ -17,8 +18,13 @@ static Rect hits[32];
 static double hx = -1e9, hy = -1e9;
 static int nhits;
 static double view_w, view_h;
-static int edge_dir;
-static int64_t edge_next;
+static double goal;            /* position visée */
+static bool hover_live;        /* le pointeur est le dernier moyen de navigation utilisé */
+static int hover_card = -1;    /* carte sous le pointeur au dernier contrôle */
+#define INTRO_MS 800           /* glissement d'ouverture, comme shell.qml */
+#define INTRO_CARDS 6
+static int64_t intro_us;       /* début de l'intro (0 = terminée) */
+static double intro_from;
 typedef struct { double poly[8]; int index; } CardHit;
 static CardHit cards[160];
 static int ncards;
@@ -34,29 +40,58 @@ Entry *entry_at(int v) {
 static double out_cubic(double t) { t = 1 - CLAMP(t, 0, 1); return 1 - t * t * t; }
 static double lerp(double a, double b, double t) { return a + (b - a) * t; }
 
-/* ressort amorti critique : la vitesse reste continue quand la cible change */
+/* Mouvement : app.pos suit « goal » comme un ressort amorti sans rebond.
+ * app.vel = vitesse actuelle : un nouvel ordre ne la remet jamais à zéro,
+ * donc pas d'arrêt ni de redémarrage entre deux cartes. */
 static void update_pos(void) {
-    int64_t now = g_get_monotonic_time();
-    double dt = (now - app.pos_us) / 1e6;
-    app.pos_us = now;
     if (!app.pos_anim) return;
-    double om = 5000.0 / MAX(app.cfg.scroll_duration, 1);
-    double d = app.pos - app.sel, k = (app.vel + om * d) * dt, decay = exp(-om * dt);
-    app.vel = (app.vel - om * k) * decay;
-    app.pos = app.sel + (d + k) * decay;
-    if (fabs(app.pos - app.sel) < .002 && fabs(app.vel) < .05)
-        app.pos = app.sel, app.vel = 0, app.pos_anim = false;
+    int64_t now = now_ms();
+    double dt = CLAMP(now - app.pos_us, 0, 50) / 1000.0;
+    app.pos_us = now;
+    int n = cur_list()->n;
+    if (intro_us) {                                /* OutQuint */
+        double t = CLAMP((now - intro_us) / (double)INTRO_MS, 0, 1), r = 1 - t;
+        app.pos = intro_from + (goal - intro_from) * (1 - r * r * r * r * r);
+        if (t >= 1) { intro_us = 0; app.pos_anim = false; }
+        return;
+    }
+    double w = 4000.0 / MAX(app.cfg.scroll_duration, 1);   /* raideur */
+    double x = app.pos - goal, b = app.vel + w * x, k = exp(-w * dt);
+    app.pos = goal + (x + b * dt) * k;
+    app.vel = (app.vel - w * b * dt) * k;
+    app.pos = CLAMP(app.pos, 0, MAX(0, n - 1));
+    if (fabs(app.pos - goal) < .001 && fabs(app.vel) < .01) {
+        app.pos = goal;
+        app.vel = 0;
+        app.pos_anim = false;
+    }
+}
+
+static void start_motion(void) {
+    if (!app.pos_anim) {
+        app.pos_us = now_ms();
+        app.vel = 0;
+        app.pos_anim = true;
+    }
+    app.dirty = true;
 }
 
 void select_index(int i, bool animate) {
     int n = cur_list()->n;
     update_pos();
+    intro_us = 0;
     if (!n) i = 0;
     else i = CLAMP(i, 0, n - 1);
     app.sel = i;
-    app.pos_anim = animate && app.cfg.scroll_duration > 0;
-    app.pos_us = g_get_monotonic_time();
-    if (!app.pos_anim) app.pos = i, app.vel = 0;
+    goal = i;
+    if (animate && app.cfg.scroll_duration > 0) {
+        if (fabs(app.pos - goal) > 6) app.pos = goal + (app.pos > goal ? 6 : -6);  /* grands sauts */
+        if (app.pos != goal) start_motion();
+    } else {
+        app.pos = i;
+        app.vel = 0;
+        app.pos_anim = false;
+    }
     app.dirty = true;
     if (app.tab == TAB_WALLHAVEN) wh_more();
 }
@@ -126,15 +161,24 @@ static cairo_surface_t *scale_card(const char *path, int w, int h, int scale) {
 
 /* ── décodage dans un thread : l'animation n'attend jamais le disque ── */
 typedef struct { Entry *e; char *path; int w, h, scale; cairo_surface_t *out; } Load;
-static GAsyncQueue *requests, *results;
+static GMutex load_lock;
+static GCond load_cond;
+static GQueue load_req = G_QUEUE_INIT, load_res = G_QUEUE_INIT;
 static int wake_fd = -1;
+#define MAX_PENDING_LOADS 24
 
 static gpointer loader(gpointer unused) {
     (void)unused;
+    setpriority(PRIO_PROCESS, 0, 8);   /* ne prive jamais le thread de rendu */
     for (;;) {
-        Load *l = g_async_queue_pop(requests);
+        g_mutex_lock(&load_lock);
+        while (g_queue_is_empty(&load_req)) g_cond_wait(&load_cond, &load_lock);
+        Load *l = g_queue_pop_head(&load_req);   /* LIFO : cartes visibles d'abord */
+        g_mutex_unlock(&load_lock);
         l->out = scale_card(l->path, l->w, l->h, l->scale);
-        g_async_queue_push(results, l);
+        g_mutex_lock(&load_lock);
+        g_queue_push_tail(&load_res, l);
+        g_mutex_unlock(&load_lock);
         uint64_t one = 1;
         if (write(wake_fd, &one, sizeof one) < 0) continue;
     }
@@ -144,8 +188,6 @@ static gpointer loader(gpointer unused) {
 int loader_fd(void) {
     if (wake_fd < 0) {
         wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        requests = g_async_queue_new();
-        results = g_async_queue_new();
         g_thread_unref(g_thread_new("images", loader, NULL));
     }
     return wake_fd;
@@ -155,7 +197,9 @@ void loader_collect(void) {
     uint64_t n;
     if (read(wake_fd, &n, sizeof n) < 0) return;
     Load *l;
-    while ((l = g_async_queue_try_pop(results))) {
+    g_mutex_lock(&load_lock);
+    while ((l = g_queue_pop_head(&load_res))) {
+        g_mutex_unlock(&load_lock);
         entry_drop_surface(l->e);
         l->e->surf = l->out;
         l->e->surf_scale = l->scale;
@@ -164,7 +208,9 @@ void loader_collect(void) {
         g_free(l->path);
         g_free(l);
         app.dirty = true;
+        g_mutex_lock(&load_lock);
     }
+    g_mutex_unlock(&load_lock);
 }
 
 static cairo_surface_t *card_surface(Entry *e, int w, int h, int scale) {
@@ -174,7 +220,19 @@ static cairo_surface_t *card_surface(Entry *e, int w, int h, int scale) {
         Load *l = g_new0(Load, 1);
         *l = (Load){ e, g_strdup(e->thumb), w, h, scale, NULL };
         e->loading = true;
-        g_async_queue_push(requests, l);
+        g_mutex_lock(&load_lock);
+        /* au défilement rapide, on jette les vieilles demandes devenues inutiles */
+        while (g_queue_get_length(&load_req) >= MAX_PENDING_LOADS) {
+            Load *old = g_queue_pop_tail(&load_req);
+            if (old) {
+                old->e->loading = false;
+                g_free(old->path);
+                g_free(old);
+            }
+        }
+        g_queue_push_head(&load_req, l);
+        g_cond_signal(&load_cond);
+        g_mutex_unlock(&load_lock);
     }
     return e->surf;
 }
@@ -218,9 +276,17 @@ static const double WHITE[3] = { 1, 1, 1 }, BLACK[3] = { 0, 0, 0 }, RED[3] = { 1
 /* align : -1 gauche, 0 centré, 1 droite ; retourne la largeur */
 static double text(cairo_t *cr, const char *s, const char *font, int px, double x, double y,
                    double maxw, int align, const double col[3], double a, bool shadow) {
+    static GHashTable *fonts;
+    if (!fonts) fonts = g_hash_table_new(g_str_hash, g_str_equal);
+    char fkey[128];
+    g_snprintf(fkey, sizeof fkey, "%s@%d", font, px);
+    PangoFontDescription *fd = g_hash_table_lookup(fonts, fkey);
+    if (!fd) {
+        fd = pango_font_description_from_string(font);
+        pango_font_description_set_absolute_size(fd, px * PANGO_SCALE);
+        g_hash_table_insert(fonts, g_strdup(fkey), fd);
+    }
     PangoLayout *l = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd = pango_font_description_from_string(font);
-    pango_font_description_set_absolute_size(fd, px * PANGO_SCALE);
     pango_layout_set_font_description(l, fd);
     pango_layout_set_text(l, s, -1);
     if (maxw > 0) {
@@ -242,7 +308,6 @@ static double text(cairo_t *cr, const char *s, const char *font, int px, double 
         cairo_move_to(cr, dx, y);
         pango_cairo_show_layout(cr, l);
     }
-    pango_font_description_free(fd);
     g_object_unref(l);
     return w;
 }
@@ -443,8 +508,10 @@ static void help(cairo_t *cr, bool vertical, double x, double y, double maxw, bo
 static void paint_card(cairo_t *cr, Entry *e, double x, double y, int w, int h, int scale,
                        double alpha, double vis) {
     cairo_surface_t *s = card_surface(e, w, h, scale);
-    if (s) cairo_set_source_surface(cr, s, round(x * scale) / scale, round(y * scale) / scale);
-    else cairo_set_source_rgb(cr, .12, .12, .15);
+    if (s) {
+        cairo_set_source_surface(cr, s, round(x * scale) / scale, round(y * scale) / scale);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    } else cairo_set_source_rgb(cr, .12, .12, .15);
     if (vis >= .999) {
         cairo_fill_preserve(cr);
         if (alpha < .999) {                      /* assombrit les voisines */
@@ -588,28 +655,45 @@ static void draw_vertical(cairo_t *cr, int W, int H, int scale) {
     help(cr, true, lx, H - 58, vw, false);
 }
 
+static void hover_check(void);
+
 void ui_draw(cairo_t *cr, int w, int h, int scale) {
     view_w = w; view_h = h;
+    static bool opened;
+    if (!opened) {                 /* ouverture : on arrive en glissant sur le fond actuel */
+        opened = true;
+        if (app.sel > 0 && app.cfg.scroll_duration > 0) {
+            intro_from = app.pos = MAX(0, app.sel - INTRO_CARDS);
+            goal = app.sel;
+            intro_us = app.pos_us = now_ms();
+            app.pos_anim = true;
+        }
+    }
     update_pos();
     nhits = ncards = 0;
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, app.cfg.overlay_enabled ? app.cfg.overlay_opacity : 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    if (app.cfg.vertical) draw_vertical(cr, w, h, scale);
-    else draw_carousel(cr, w, h, scale);
-
-    /* précharge au-delà de l'écran, puis borne la mémoire */
+    /* précharge au-delà de l'écran (pas pendant une transition de fond :
+       matugen/awww utilisent déjà le CPU), puis borne la mémoire */
     Config *c = &app.cfg;
     List *l = cur_list();
     int vis = c->vertical ? c->vertical_visible_neighbors : c->visible_neighbors;
     int iw = c->vertical ? c->vertical_width : (int)ceil(c->card_width + c->slant * c->card_height);
     int ih = c->vertical ? c->vertical_active_height : c->card_height;
-    for (int k = 1; k <= 6; k++) {
-        Entry *a = entry_at(app.sel + vis + k), *b = entry_at(app.sel - vis - k);
-        if (a) card_surface(a, iw, ih, scale);
-        if (b) card_surface(b, iw, ih, scale);
+    if (app.state != ST_APPLYING) {
+        for (int k = 1; k <= 6; k++) {
+            Entry *a = entry_at(app.sel + vis + k), *b = entry_at(app.sel - vis - k);
+            if (a) card_surface(a, iw, ih, scale);
+            if (b) card_surface(b, iw, ih, scale);
+        }
     }
+    if (app.cfg.vertical) draw_vertical(cr, w, h, scale);
+    else draw_carousel(cr, w, h, scale);
+
+    hover_check();   /* les cartes ont pu glisser sous un pointeur immobile */
+
     int keep = vis + 16, cur = app.sel;
     for (int i = 0; i < l->n; i++) {
         int d = abs(i - cur);
@@ -621,6 +705,8 @@ void ui_draw(cairo_t *cr, int w, int h, int scale) {
 bool ui_animating(void) {
     return app.pos_anim || app.state == ST_APPLYING || app.state == ST_DONE;
 }
+
+bool ui_moving(void) { return app.pos_anim || intro_us; }
 
 static void launch(Entry *e);
 
@@ -649,24 +735,14 @@ static void launch(Entry *e) {
 int64_t ui_tick(void) {
     int64_t now = now_ms(), next = 0;
 #define WAKE(t) do { int64_t t_ = (t); if (!next || t_ < next) next = t_; } while (0)
-    if (edge_dir) {
-        if (!edge_next) edge_next = now;
-        if (now >= edge_next) {
-            int target = app.sel + edge_dir, n = cur_list()->n;
-            if (target < 0 || target >= n) {
-                edge_dir = 0; edge_next = 0;
-            } else {
-                select_index(target, true);
-                edge_next = now + MAX(30, app.cfg.scroll_duration / 6);
-                WAKE(edge_next);
-            }
-        } else WAKE(edge_next);
-    }
     if (app.filter_at) {
         if (now >= app.filter_at) { app.filter_at = 0; filter_local(); app.dirty = true; }
         else WAKE(app.filter_at);
     }
-    if (app.state == ST_APPLYING && app.proc_done && now - app.state_start >= app.cfg.fill_duration) {
+    /* une demande en attente part dès que le script précédent est fini,
+       sans attendre la fin de l'animation de remplissage */
+    if (app.state == ST_APPLYING && app.proc_done &&
+        (app.pending || now - app.state_start >= app.cfg.fill_duration)) {
         if (app.pending) {
             Entry *e = app.pending;
             app.pending = NULL;
@@ -688,6 +764,15 @@ int64_t ui_tick(void) {
     if (app.confirm_until) {
         if (now >= app.confirm_until) { app.confirm_until = 0; app.dirty = true; }
         else WAKE(app.confirm_until);
+    }
+    /* barre de chargement : 30 i/s suffisent (le défilement reste à 60 i/s) */
+    if ((app.state == ST_APPLYING || app.state == ST_DONE) && !app.pos_anim) {
+        static int64_t anim_next;
+        if (!anim_next || now >= anim_next) {
+            anim_next = now + 33;
+            app.dirty = true;
+        }
+        WAKE(anim_next);
     }
     return next;
 }
@@ -745,6 +830,7 @@ static void action(int act) {
 }
 
 void ui_key(uint32_t sym, const char *utf8, bool ctrl, bool shift) {
+    hover_live = false;      /* le clavier reprend la main */
     bool v = app.cfg.vertical, wh = app.tab == TAB_WALLHAVEN;
     char *q = app.query[app.tab];
     int n = cur_list()->n;
@@ -798,33 +884,24 @@ static int card_at(double x, double y) {
     return INT32_MIN;
 }
 
-/* survol : un nouveau pas seulement après un vrai déplacement du pointeur,
- * sinon les cartes qui glissent sous la souris s'enchaînent par à-coups.
- * Aux extrémités du carrousel, le défilement se répète tant que le pointeur
- * y reste (et s'arrête aux bornes de la liste, sans bouclage). */
-void ui_leave(void) { edge_dir = 0; edge_next = 0; }
+/* survol, comme le onEntered de shell.qml : dès qu'une autre carte arrive
+ * sous le pointeur (souris qui bouge OU cartes qui glissent), elle devient la
+ * carte active. Loin du centre, le défilement s'enchaîne donc tout seul. */
+static void hover_check(void) {
+    if (!hover_live || intro_us) return;
+    int i = card_at(hx, hy);
+    if (i == INT32_MIN || i == hover_card) return;
+    hover_card = i;
+    if (i != app.sel) select_index(i, true);
+}
+
+void ui_leave(void) { hover_live = false; hover_card = -1; hx = hy = -1e9; }
 
 void ui_motion(double x, double y) {
-    if (view_w > 0 && view_h > 0) {
-        double span = app.cfg.vertical ? view_h : view_w;
-        double zone = CLAMP(span * 0.06, 56.0, 120.0);
-        double pos = app.cfg.vertical ? y : x;
-        int dir = pos < zone ? -1 : pos > span - zone ? 1 : 0;
-        if (dir) {
-            if (dir != edge_dir) {
-                edge_dir = dir;
-                edge_next = now_ms();
-                app.dirty = true;
-            }
-            return;
-        }
-    }
-    edge_dir = 0; edge_next = 0;
-    if (hypot(x - hx, y - hy) < 24) return;
-    int i = card_at(x, y);
-    if (i == INT32_MIN || i == app.sel) return;
+    if (x == hx && y == hy) return;
     hx = x; hy = y;
-    select_index(i, true);
+    hover_live = true;
+    hover_check();
 }
 
 void ui_click(double x, double y) {
@@ -838,4 +915,4 @@ void ui_click(double x, double y) {
     else app.quit = true;
 }
 
-void ui_wheel(int dir) { select_index(app.sel + dir, true); }
+void ui_wheel(int dir) { hover_live = false; select_index(app.sel + dir, true); }

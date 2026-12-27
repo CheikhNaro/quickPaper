@@ -58,7 +58,7 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     (void)d; (void)t;
     wl_callback_destroy(cb);
     frame_pending = false;
-    if (ui_animating()) app.dirty = true;
+    if (ui_moving()) app.dirty = true;   /* barre de chargement cadencée par ui_tick */
 }
 static const struct wl_callback_listener frame_listener = { frame_done };
 

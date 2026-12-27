@@ -100,6 +100,7 @@ void loader_collect(void);
 void select_index(int i, bool animate);
 void ui_draw(cairo_t *cr, int w, int h, int scale);
 bool ui_animating(void);
+bool ui_moving(void);
 int64_t ui_tick(void);
 void ui_switch_tab(int tab);
 void ui_key(uint32_t sym, const char *utf8, bool ctrl, bool shift);
